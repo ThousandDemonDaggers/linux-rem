@@ -1,0 +1,15 @@
+out/
+**/__pycache__/
+*.pyc
+*.deb
+*.rpm
+*.apk
+*.xbps
+*.txz
+*.pkg.tar.zst
+*.iso
+*private*
+*.sec
+*.sec.asc
+.env
+.env.*

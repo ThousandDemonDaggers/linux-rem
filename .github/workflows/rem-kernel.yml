@@ -1,0 +1,233 @@
+name: rem-kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the published kernel version is already current
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 18 * * *"
+  push:
+    branches:
+      - main
+    paths:
+      - "kernel/**"
+      - ".github/workflows/rem-kernel.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      version: ${{ steps.decide.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compare published kernel with the latest CachyOS release
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ github.event.inputs.force }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORK_ROOT: ${{ github.workspace }}/out/kernel-build
+        run: |
+          set -euo pipefail
+          version="$(./kernel/build-rem.sh latest)"
+          published_v2=""
+          published_v3=""
+          signed=false
+          if gh release download packages --pattern Packages --dir /tmp/rem-packages --clobber; then
+            published_v2="$(awk '
+              $1 == "Package:" && $2 == "linux-image-rem-v2" { want=1; next }
+              want && $1 == "Version:" { print $2; exit }
+            ' /tmp/rem-packages/Packages)"
+            published_v3="$(awk '
+              $1 == "Package:" && $2 == "linux-image-rem-v3" { want=1; next }
+              want && $1 == "Version:" { print $2; exit }
+            ' /tmp/rem-packages/Packages)"
+          fi
+          if gh release download packages --pattern InRelease --dir /tmp/rem-packages --clobber; then
+            signed=true
+          fi
+          echo "latest rem kernel: $version"
+          echo "published v2: ${published_v2:-none}"
+          echo "published v3: ${published_v3:-none}"
+          echo "signed apt metadata: $signed"
+          if [ "$FORCE" = "true" ]; then
+            echo "forced rebuild"
+            build=true
+          elif [ "$EVENT_NAME" = "push" ]; then
+            echo "kernel sources changed; build required"
+            build=true
+          elif [ "$published_v2" = "$version" ] && [ "$published_v3" = "$version" ] && [ "$signed" = "true" ]; then
+            echo "published kernels are already $version; skipping build"
+            build=false
+          else
+            echo "new kernel version available; build required"
+            build=true
+          fi
+          {
+            echo "build=$build"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        isa: [v2, v3]
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            clang lld llvm python3 git curl xz-utils zstd rsync \
+            kmod cpio dwarves dpkg-dev apt-utils gnupg rpm pahole \
+            bindgen libclang-dev
+          if command -v rustup >/dev/null 2>&1; then
+            rustup component add rust-src
+          fi
+          command -v rustc
+          rustc --version
+          bindgen --version
+          pahole --version
+
+      - name: Build rem kernel ${{ matrix.isa }}
+        env:
+          WORK_ROOT: ${{ github.workspace }}/out/kernel-build
+          ISA: ${{ matrix.isa }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./kernel/build-rem.sh build
+
+      - name: Upload packages and reports
+        uses: actions/upload-artifact@v7
+        with:
+          name: rem-kernel-${{ matrix.isa }}
+          path: |
+            out/kernel-build/artifacts/
+            out/kernel-build/reports/
+          if-no-files-found: error
+
+  publish:
+    needs: [check, build]
+    if: needs.check.outputs.build == 'true' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Collect packages
+        run: |
+          mkdir -p out/packages out/apt-src out/release
+          find artifacts -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.apk' -o -name '*.txz' -o -name '*.xbps' -o -name '*.pkg.tar.zst' -o -name '*.tar.xz' -o -name '*.tar.zst' \) -exec cp {} out/packages/ \;
+          cp out/packages/linux-image-rem-*_amd64.deb out/packages/linux-headers-rem-*_amd64.deb out/apt-src/
+          ls -lh out/packages
+
+      - name: Build apt repository
+        id: apt
+        env:
+          APT_SIGNING_KEY: ${{ secrets.REM_APT_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$APT_SIGNING_KEY" ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "REM_APT_SIGNING_KEY is missing; packages stay in the workflow artifact."
+            exit 0
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dpkg-dev apt-utils gnupg
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+          key_id="$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ { print $5; exit }')"
+          if [ -z "$key_id" ]; then
+            echo "REM_APT_SIGNING_KEY must contain the private key."
+            exit 1
+          fi
+          APT_SIGNING_KEY="$key_id" ./kernel/apt/build-repo.sh out/apt-src out/apt-repo
+          test -f out/apt-repo/InRelease
+          test -f out/apt-repo/Release.gpg
+          cp kernel/apt/rem-kernel-archive-key.asc out/apt-repo/rem-kernel-archive-key.asc
+          cp kernel/apt/add-repo.sh out/apt-repo/add-repo.sh
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Stage release assets
+        if: steps.apt.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          cp out/apt-repo/* out/release/
+          find out/packages -type f ! -name '*.deb' -exec cp {} out/release/ \;
+          bore="$(find artifacts -type f -name '0001-bore.patch' | head -n 1)"
+          acpi="$(find artifacts -type f -name '0001-acpi-call.patch' | head -n 1)"
+          vmscan="$(find artifacts -type f -name '0002-vmscan-direct-reclaim.patch' | head -n 1)"
+          config_v2="$(find artifacts -type f -name 'config-rem-v2' | head -n 1)"
+          config_v3="$(find artifacts -type f -name 'config-rem-v3' | head -n 1)"
+          test -n "$bore" && test -f "$bore"
+          test -n "$acpi" && test -f "$acpi"
+          test -n "$vmscan" && test -f "$vmscan"
+          test -n "$config_v2" && test -f "$config_v2"
+          test -n "$config_v3" && test -f "$config_v3"
+          cp "$bore" out/release/0001-bore.patch
+          cp "$acpi" out/release/0001-acpi-call.patch
+          cp "$vmscan" out/release/0002-vmscan-direct-reclaim.patch
+          cp "$config_v2" out/release/config-rem-v2
+          cp "$config_v3" out/release/config-rem-v3
+          for pkg in v2 v3; do
+            manifest="$(find artifacts -type f -name "manifest-$pkg.json" | head -n 1)"
+            test -n "$manifest" && test -f "$manifest"
+            cp "$manifest" "out/release/manifest-$pkg.json"
+          done
+          (
+            cd out/release
+            rm -f SHA256SUMS
+            sha256sum -- * > SHA256SUMS
+          )
+          ls -lh out/release
+
+      - name: Publish packages release
+        if: steps.apt.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=packages
+          title="linux-rem kernel"
+          notes="Install linux-rem-v2 on x86-64-v2 machines and linux-rem-v3 on x86-64-v3 machines."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "$title" --notes "$notes" --latest --target "$GITHUB_SHA"
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "$title" --notes "$notes" --latest
+          fi
+          gh release view "$tag" --json assets --jq '.assets[].name' > /tmp/rem-published-assets
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            if [ ! -e "out/release/$asset" ]; then
+              gh release delete-asset "$tag" "$asset" --yes
+            fi
+          done < /tmp/rem-published-assets
+          gh release upload "$tag" out/release/* --clobber
