@@ -1,0 +1,19 @@
+Extra patches in this directory are applied on top of the CachyOS tree.
+
+Order:
+- downloaded `*.patch` files and any local `*.patch` files are applied in lexicographic order
+- if a patch is already in the tree, it is skipped
+- if a required patch does not apply, the build stops
+
+The CachyOS tarball already carries ADIOS, BBRv3, and ACS override. The build downloads these CachyOS patches from the `kernel-patches` commit recorded for that signed release and stops if a download fails:
+
+- `sched/0001-bore-cachy.patch`
+- `misc/0001-acpi-call.patch`
+
+The build then compares that CachyOS BORE version with the BORE patch in the PikaOS `linux-pikaos-<series>` tree. It uses the newer patch when that patch applies, and otherwise keeps the CachyOS patch. If the newer PikaOS patch does not apply, the build stops.
+
+Local patches in this directory apply to every package:
+
+- `0002-vmscan-direct-reclaim.patch`, the upstream fix for the inverted free-page check in `allow_direct_reclaim()`
+
+`acpi_call` and Binder are not stored in this repository.
